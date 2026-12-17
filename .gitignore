@@ -2,6 +2,11 @@ out/
 build/
 target/
 *.class
+build/
+.deps/
+data/*.db
+data/*.db-shm
+data/*.db-wal
 .DS_Store
 .idea/
 *.iml
