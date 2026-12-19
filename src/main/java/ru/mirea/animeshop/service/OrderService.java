@@ -4,6 +4,7 @@ import ru.mirea.animeshop.data.ShopDatabase;
 import ru.mirea.animeshop.delivery.DeliveryMethod;
 import ru.mirea.animeshop.model.CartItem;
 import ru.mirea.animeshop.model.Customer;
+import ru.mirea.animeshop.model.OrderStatus;
 
 import java.util.List;
 import java.util.Objects;
@@ -24,6 +25,22 @@ public final class OrderService {
             DeliveryMethod deliveryMethod
     ) {
         return database.createOrder(customer, cart, deliveryMethod);
+    }
+
+    public OrderStatus shipOrder(long orderId, String trackingNumber) {
+        return database.shipOrder(orderId, trackingNumber);
+    }
+
+    public OrderStatus completeOrder(long orderId) {
+        return database.completeOrder(orderId);
+    }
+
+    public ShopDatabase.OrderSnapshot getOrder(long orderId) {
+        return database.getOrder(orderId);
+    }
+
+    public List<ShopDatabase.OrderItemSnapshot> getOrderItems(long orderId) {
+        return database.getOrderItems(orderId);
     }
 
     public ShopDatabase.InventorySnapshot getInventory(int productId) {

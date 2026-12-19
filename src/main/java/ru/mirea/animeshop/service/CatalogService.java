@@ -15,6 +15,14 @@ public final class CatalogService {
         this.database = Objects.requireNonNull(database, "База данных не задана.");
     }
 
+    public List<ShopDatabase.Lookup> getCategories() {
+        return database.getCategories();
+    }
+
+    public List<ShopDatabase.Lookup> getFranchises() {
+        return database.getFranchises();
+    }
+
     public List<ShopDatabase.ProductSnapshot> searchProducts(
             String query,
             Integer categoryId,

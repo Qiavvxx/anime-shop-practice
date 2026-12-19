@@ -38,14 +38,18 @@ CREATE TABLE IF NOT EXISTS store_order (
     order_id INTEGER PRIMARY KEY AUTOINCREMENT,
     customer_id INTEGER NOT NULL REFERENCES customer(customer_id),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    status TEXT NOT NULL CHECK (status IN ('AWAITING_PAYMENT', 'PAID', 'CANCELLED')),
+    status TEXT NOT NULL CHECK (status IN ('AWAITING_PAYMENT', 'PAID', 'SHIPPED', 'COMPLETED', 'CANCELLED')),
     recipient_name TEXT NOT NULL,
     recipient_phone TEXT,
     delivery_address TEXT,
     delivery_method TEXT NOT NULL,
     delivery_cost_cents INTEGER NOT NULL CHECK (delivery_cost_cents >= 0),
     tracking_number TEXT,
-    total_cents INTEGER NOT NULL CHECK (total_cents >= 0)
+    total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+    CHECK (status <> 'SHIPPED' OR
+        (delivery_method = 'Курьер' AND tracking_number IS NOT NULL AND length(trim(tracking_number)) > 0)),
+    CHECK (status <> 'COMPLETED' OR delivery_method <> 'Курьер' OR
+        (tracking_number IS NOT NULL AND length(trim(tracking_number)) > 0))
 );
 
 CREATE INDEX IF NOT EXISTS idx_order_customer ON store_order(customer_id);

@@ -45,23 +45,61 @@ public final class ShopDatabase {
                 Files.createDirectories(parent);
             }
             Class.forName("org.sqlite.JDBC");
-            try (InputStream input = ShopDatabase.class.getResourceAsStream("/db/schema.sql")) {
-                if (input == null) {
-                    throw new IllegalStateException("Не найден файл схемы /db/schema.sql.");
+            try (Connection connection = open(); Statement statement = connection.createStatement()) {
+                int version;
+                try (ResultSet rows = statement.executeQuery("PRAGMA user_version")) {
+                    version = rows.next() ? rows.getInt(1) : 0;
                 }
-                String schema = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-                try (Connection connection = open(); Statement statement = connection.createStatement()) {
-                    for (String sql : schema.split(";")) {
-                        if (!sql.isBlank()) {
-                            statement.execute(sql);
+                if (version > 2) {
+                    throw new IllegalStateException("База создана более новой версией программы.");
+                }
+                boolean oldOrders;
+                try (ResultSet rows = statement.executeQuery(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_order'")) {
+                    oldOrders = version < 2 && rows.next();
+                }
+                // Для замены таблицы временно отключаем внешние ключи только на этом соединении.
+                if (oldOrders) {
+                    statement.execute("PRAGMA foreign_keys = OFF");
+                }
+                connection.setAutoCommit(false);
+                try {
+                    if (oldOrders) {
+                        executeSqlResource(statement, "/db/migrate_v2.sql");
+                    }
+                    executeSqlResource(statement, "/db/schema.sql");
+                    try (ResultSet rows = statement.executeQuery("PRAGMA foreign_key_check")) {
+                        if (rows.next()) {
+                            throw new IllegalStateException("Нарушена ссылочная целостность базы.");
                         }
                     }
+                    statement.execute("PRAGMA user_version = 2");
+                    connection.commit();
+                } catch (IOException | SQLException | RuntimeException exception) {
+                    connection.rollback();
+                    throw exception;
                 }
+                // Соединение закроется. Все рабочие соединения включают внешние ключи.
             }
         } catch (ClassNotFoundException exception) {
             throw new IllegalStateException("Не загружен драйвер SQLite JDBC.", exception);
         } catch (IOException | SQLException exception) {
             throw new IllegalStateException("Не удалось подготовить базу данных " + databasePath, exception);
+        }
+    }
+
+    private static void executeSqlResource(Statement statement, String resource)
+            throws IOException, SQLException {
+        try (InputStream input = ShopDatabase.class.getResourceAsStream(resource)) {
+            if (input == null) {
+                throw new IllegalStateException("Не найден файл " + resource);
+            }
+            String script = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            for (String sql : script.split(";")) {
+                if (!sql.isBlank()) {
+                    statement.execute(sql);
+                }
+            }
         }
     }
 
@@ -337,6 +375,127 @@ public final class ShopDatabase {
         });
     }
 
+    // Отправить можно только оплаченный курьерский заказ; номер вводится сотрудником.
+    public OrderStatus shipOrder(long orderId, String trackingNumber) {
+        if (orderId <= 0 || trackingNumber == null || trackingNumber.isBlank()
+                || trackingNumber.strip().length() > 64) {
+            throw new IllegalArgumentException("Укажите номер заказа и трек-номер (1–64 символа).");
+        }
+        String tracking = trackingNumber.strip();
+        return inTransaction(connection -> {
+            OrderSnapshot order = readOrder(connection, orderId);
+            if (!"PAID".equals(order.status()) || !"Курьер".equals(order.deliveryMethod())) {
+                throw new IllegalStateException("Передать в доставку можно только оплаченный курьерский заказ.");
+            }
+            try (PreparedStatement statement = connection.prepareStatement("""
+                    UPDATE store_order SET status = 'SHIPPED', tracking_number = ?
+                    WHERE order_id = ? AND status = 'PAID' AND delivery_method = 'Курьер'
+                    """)) {
+                statement.setString(1, tracking);
+                statement.setLong(2, orderId);
+                if (statement.executeUpdate() != 1) {
+                    throw new IllegalStateException("Состояние заказа изменилось.");
+                }
+            }
+            return OrderStatus.SHIPPED;
+        });
+    }
+
+    // Курьерский заказ завершается после отправки, самовывоз — после оплаты.
+    public OrderStatus completeOrder(long orderId) {
+        if (orderId <= 0) {
+            throw new IllegalArgumentException("Номер заказа должен быть положительным.");
+        }
+        return inTransaction(connection -> {
+            OrderSnapshot order = readOrder(connection, orderId);
+            boolean courier = "Курьер".equals(order.deliveryMethod()) && "SHIPPED".equals(order.status());
+            boolean pickup = "Самовывоз".equals(order.deliveryMethod()) && "PAID".equals(order.status());
+            if (!courier && !pickup) {
+                throw new IllegalStateException("Завершить можно отправленный заказ или оплаченный самовывоз.");
+            }
+            try (PreparedStatement statement = connection.prepareStatement("""
+                    UPDATE store_order SET status = 'COMPLETED'
+                    WHERE order_id = ? AND status = ?
+                    """)) {
+                statement.setLong(1, orderId);
+                statement.setString(2, order.status());
+                if (statement.executeUpdate() != 1) {
+                    throw new IllegalStateException("Состояние заказа изменилось.");
+                }
+            }
+            return OrderStatus.COMPLETED;
+        });
+    }
+
+    public OrderSnapshot getOrder(long orderId) {
+        if (orderId <= 0) {
+            throw new IllegalArgumentException("Номер заказа должен быть положительным.");
+        }
+        try (Connection connection = open()) {
+            return readOrder(connection, orderId);
+        } catch (SQLException exception) {
+            throw databaseError("Не удалось прочитать заказ.", exception);
+        }
+    }
+
+    private static OrderSnapshot readOrder(Connection connection, long orderId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT order_id, status, total_cents, delivery_method, created_at, tracking_number,
+                       customer_id, recipient_name, delivery_cost_cents
+                FROM store_order WHERE order_id = ?
+                """)) {
+            statement.setLong(1, orderId);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new IllegalArgumentException("Заказ №" + orderId + " не найден.");
+                }
+                return orderSnapshot(result);
+            }
+        }
+    }
+
+    private static OrderSnapshot orderSnapshot(ResultSet result) throws SQLException {
+        return new OrderSnapshot(
+                result.getLong("order_id"), result.getString("status"),
+                centsToMoney(result.getLong("total_cents")), result.getString("delivery_method"),
+                result.getString("created_at"), result.getString("tracking_number"),
+                result.getInt("customer_id"), result.getString("recipient_name"),
+                centsToMoney(result.getLong("delivery_cost_cents")));
+    }
+
+    public List<OrderItemSnapshot> getOrderItems(long orderId) {
+        try (Connection connection = open()) {
+            readOrder(connection, orderId);
+            return readOrderLines(connection, orderId).stream()
+                    .map(line -> new OrderItemSnapshot(line.productId(), line.productName(),
+                            line.quantity(), centsToMoney(line.unitPriceCents())))
+                    .toList();
+        } catch (SQLException exception) {
+            throw databaseError("Не удалось прочитать позиции заказа.", exception);
+        }
+    }
+
+    public List<Lookup> getCategories() {
+        return readLookups("SELECT category_id, name FROM category ORDER BY category_id");
+    }
+
+    public List<Lookup> getFranchises() {
+        return readLookups("SELECT franchise_id, name FROM franchise ORDER BY franchise_id");
+    }
+
+    private List<Lookup> readLookups(String sql) {
+        try (Connection connection = open(); Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery(sql)) {
+            List<Lookup> rows = new ArrayList<>();
+            while (result.next()) {
+                rows.add(new Lookup(result.getInt(1), result.getString(2)));
+            }
+            return rows;
+        } catch (SQLException exception) {
+            throw databaseError("Не удалось прочитать справочник.", exception);
+        }
+    }
+
     public InventorySnapshot getInventory(int productId) {
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement("""
@@ -366,20 +525,15 @@ public final class ShopDatabase {
         }
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement("""
-                     SELECT order_id, status, total_cents, delivery_method, created_at
+                     SELECT order_id, status, total_cents, delivery_method, created_at, tracking_number,
+                       customer_id, recipient_name, delivery_cost_cents
                      FROM store_order ORDER BY order_id DESC LIMIT ?
                      """)) {
             statement.setInt(1, limit);
             try (ResultSet result = statement.executeQuery()) {
                 List<OrderSnapshot> orders = new ArrayList<>();
                 while (result.next()) {
-                    orders.add(new OrderSnapshot(
-                            result.getLong("order_id"),
-                            result.getString("status"),
-                            centsToMoney(result.getLong("total_cents")),
-                            result.getString("delivery_method"),
-                            result.getString("created_at")
-                    ));
+                    orders.add(orderSnapshot(result));
                 }
                 return orders;
             }
@@ -599,12 +753,22 @@ public final class ShopDatabase {
         }
     }
 
+    public record OrderItemSnapshot(int productId, String name, int quantity, BigDecimal unitPrice) {
+    }
+
+    public record Lookup(int id, String name) {
+    }
+
     public record OrderSnapshot(
             long id,
             String status,
             BigDecimal total,
             String deliveryMethod,
-            String createdAt
+            String createdAt,
+            String trackingNumber,
+            int customerId,
+            String recipientName,
+            BigDecimal deliveryCost
     ) {
     }
 }

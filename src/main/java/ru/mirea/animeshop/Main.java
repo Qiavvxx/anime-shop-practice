@@ -13,77 +13,65 @@ import ru.mirea.animeshop.service.PaymentService;
 import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Scanner;
 
 public final class Main {
     private Main() {
     }
 
     public static void main(String[] args) {
+        String mode = args.length == 0 ? "--menu" : args[0];
+        if (args.length > 1 || !List.of("--menu", "--reset-demo", "--status").contains(mode)) {
+            System.out.println("Использование: bash run.sh [--menu | --reset-demo | --status | --test]");
+            return;
+        }
         ShopDatabase database = new ShopDatabase(Path.of("data", "anime-shop.db"));
         database.initialize();
+        CatalogService catalog = new CatalogService(database);
+        OrderService orders = new OrderService(database);
+        PaymentService payments = new PaymentService(database);
 
-        if (args.length > 0 && "--reset-demo".equals(args[0])) {
+        if ("--reset-demo".equals(mode)) {
             database.resetDemoData();
             System.out.println("Демонстрационные данные восстановлены.");
+            demonstrate(catalog, orders, payments);
+            System.out.println("База данных сохранена: " + database.getDatabasePath());
         } else {
             database.seedDemoDataIfEmpty();
+            if ("--status".equals(mode)) {
+                ConsoleMenu.printStatus(catalog, orders);
+            } else {
+                try (Scanner input = new Scanner(System.in)) {
+                    new ConsoleMenu(catalog, orders, payments, input).run();
+                }
+            }
         }
-
-        CatalogService catalogService = new CatalogService(database);
-        OrderService orderService = new OrderService(database);
-        PaymentService paymentService = new PaymentService(database);
-
-        if (args.length > 0 && "--status".equals(args[0])) {
-            printStatus(catalogService, orderService);
-            return;
-        }
-        if (args.length > 0 && !"--reset-demo".equals(args[0])) {
-            System.out.println("Использование: bash run.sh [--reset-demo | --status]");
-            return;
-        }
-
-        Customer customer = new Customer(501, "Покупатель №501");
-        List<ShopDatabase.ProductSnapshot> found =
-                catalogService.searchProducts("наруто", null, null, true);
-        System.out.println("Найдено доступных товаров по запросу «Наруто»: " + found.size());
-
-        ShopDatabase.OrderReceipt paidOrder = orderService.createOrder(
-                customer,
-                List.of(new CartItem(1001, 1), new CartItem(1002, 2)),
-                new CourierDelivery(new BigDecimal("450.00"))
-        );
-        System.out.println("Заказ №" + paidOrder.id()
-                + ": " + paidOrder.total().toPlainString()
-                + " руб.; статус «" + paidOrder.status().getLabel() + "»");
-        var paidStatus =
-                paymentService.processPayment(paidOrder.id(), new DemoPaymentGateway(true));
-        System.out.println("После успешной оплаты: статус «" + paidStatus.getLabel()
-                + "»; фигурок доступно: " + orderService.getInventory(1001).availableQuantity());
-
-        ShopDatabase.OrderReceipt cancelledOrder = orderService.createOrder(
-                customer,
-                List.of(new CartItem(1003, 1)),
-                new PickupDelivery()
-        );
-        var cancelledStatus =
-                paymentService.processPayment(cancelledOrder.id(), new DemoPaymentGateway(false));
-        System.out.println("После отклонения оплаты: статус «" + cancelledStatus.getLabel()
-                + "»; брелоков доступно: "
-                + orderService.getInventory(1003).availableQuantity());
-        System.out.println("База данных сохранена: " + database.getDatabasePath());
     }
 
-    private static void printStatus(CatalogService catalogService, OrderService orderService) {
-        System.out.println("Товары и остатки:");
-        for (ShopDatabase.ProductSnapshot product :
-                catalogService.searchProducts("", null, null, false)) {
-            System.out.println("- " + product.name() + ": доступно "
-                    + product.availableQuantity() + " из " + product.stockQuantity());
-        }
-        System.out.println("Последние заказы:");
-        for (ShopDatabase.OrderSnapshot order : orderService.getRecentOrders(10)) {
-            System.out.println("- №" + order.id() + ", " + order.status() + ", "
-                    + order.total().toPlainString() + " руб., " + order.createdAt());
-        }
+    private static void demonstrate(CatalogService catalog, OrderService orders, PaymentService payments) {
+        Customer customer = new Customer(501, "Покупатель №501");
+        System.out.println("Найдено доступных товаров по запросу «Наруто»: "
+                + catalog.searchProducts("наруто", null, null, true).size());
+
+        ShopDatabase.OrderReceipt paid = orders.createOrder(customer,
+                List.of(new CartItem(1001, 1), new CartItem(1002, 2)),
+                new CourierDelivery(new BigDecimal("450.00")));
+        System.out.println("Заказ №" + paid.id() + ": " + paid.total().toPlainString()
+                + " руб.; статус «" + paid.status().getLabel() + "»");
+        var paidStatus = payments.processPayment(paid.id(), new DemoPaymentGateway(true));
+        System.out.println("После успешной оплаты: «" + paidStatus.getLabel()
+                + "»; фигурок доступно: " + orders.getInventory(1001).availableQuantity());
+        var shipped = orders.shipOrder(paid.id(), "DEMO-1001");
+        System.out.println("Заказ №" + paid.id() + ": «" + shipped.getLabel()
+                + "»; трек-номер " + orders.getOrder(paid.id()).trackingNumber());
+        var completed = orders.completeOrder(paid.id());
+        System.out.println("Заказ №" + paid.id() + ": «" + completed.getLabel() + "»");
+
+        ShopDatabase.OrderReceipt rejected = orders.createOrder(customer,
+                List.of(new CartItem(1003, 1)), new PickupDelivery());
+        var rejectedStatus = payments.processPayment(rejected.id(), new DemoPaymentGateway(false));
+        System.out.println("После отклонения оплаты заказа №" + rejected.id() + ": «"
+                + rejectedStatus.getLabel() + "»; брелоков доступно: "
+                + orders.getInventory(1003).availableQuantity());
     }
 }
